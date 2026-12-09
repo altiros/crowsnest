@@ -90,10 +90,10 @@ struct ObjectOverviewView: View {
         case "Job", "CronJob": JobSections(object: object)
         case "Service": ServiceSections(service: object)
         case "Node": NodeSections(node: object)
-        case "ConfigMap": DataSection(title: "Data", data: object["data"]?.stringMap ?? [:], isSecret: false)
+        case "ConfigMap": DataSection(title: "Data", data: object["data"]?.stringMap ?? [:], isSecret: false, object: object)
         case "Secret":
             Section("Type") { Row("Type", object["type"]?.string ?? "Opaque") }
-            DataSection(title: "Data", data: object["data"]?.stringMap ?? [:], isSecret: true)
+            DataSection(title: "Data", data: object["data"]?.stringMap ?? [:], isSecret: true, object: object)
         case "Ingress": IngressSections(ingress: object)
         case "Role", "ClusterRole": RulesSection(object: object)
         case "RoleBinding", "ClusterRoleBinding": BindingSection(object: object)
@@ -430,13 +430,23 @@ struct IngressSections: View {
 }
 
 struct DataSection: View {
+    @Environment(ClusterModel.self) private var model
     let title: String
     let data: [String: String]
     let isSecret: Bool
+    let object: KubeObject
     @State private var revealed: Set<String> = []
+    @State private var editingEntry: SecretEditDraft?
+
+    struct SecretEditDraft: Identifiable {
+        let id = UUID()
+        var originalKey: String?
+        var key: String
+        var value: String
+    }
 
     var body: some View {
-        Section("\(title) (\(data.count))") {
+        Section {
             ForEach(data.keys.sorted(), id: \.self) { key in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -448,6 +458,14 @@ struct DataSection: View {
                             }
                             .buttonStyle(.borderless)
                             .controlSize(.small)
+                            if canEditUTF8(key: key) {
+                                Button("Edit", systemImage: "pencil") {
+                                    editingEntry = SecretEditDraft(originalKey: key, key: key, value: value(for: key))
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .help("Edit decoded value")
+                            }
                         }
                         Button("Copy", systemImage: "doc.on.doc") { Pasteboard.copy(value(for: key)) }
                             .labelStyle(.iconOnly)
@@ -463,7 +481,28 @@ struct DataSection: View {
                     }
                 }
             }
+        } header: {
+            HStack {
+                Text("\(title) (\(data.count))")
+                Spacer()
+                if isSecret {
+                    Button("Add Key", systemImage: "plus") {
+                        editingEntry = SecretEditDraft(originalKey: nil, key: "", value: "")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+            }
         }
+        .sheet(item: $editingEntry) { draft in
+            SecretKeyEditorSheet(secret: object, draft: draft)
+                .environment(model)
+        }
+    }
+
+    private func canEditUTF8(key: String) -> Bool {
+        guard let raw = data[key], let decoded = Data(base64Encoded: raw) else { return true }
+        return String(data: decoded, encoding: .utf8) != nil
     }
 
     private func value(for key: String) -> String {
@@ -471,6 +510,71 @@ struct DataSection: View {
         guard isSecret else { return raw }
         guard let decoded = Data(base64Encoded: raw) else { return raw }
         return String(data: decoded, encoding: .utf8) ?? "<\(decoded.count) bytes binary>"
+    }
+}
+
+private struct SecretKeyEditorSheet: View {
+    @Environment(ClusterModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let secret: KubeObject
+    @State var draft: DataSection.SecretEditDraft
+    @State private var isSaving = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(draft.originalKey == nil ? "Add Secret Key" : "Edit Secret Key")
+                .font(.headline)
+            TextField("Key", text: $draft.key)
+                .textFieldStyle(.roundedBorder)
+                .disabled(draft.originalKey != nil)
+            Text("Decoded value (UTF-8, base64-encoded automatically on save):")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextEditor(text: $draft.value)
+                .font(.system(.callout, design: .monospaced))
+                .frame(minHeight: 140)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                if let originalKey = draft.originalKey {
+                    Button("Delete Key", role: .destructive) {
+                        Task { await patch(key: originalKey, encoded: nil) }
+                    }
+                    .disabled(isSaving)
+                }
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    let key = draft.key.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty else { error = "Key must not be empty."; return }
+                    let encoded = Data(draft.value.utf8).base64EncodedString()
+                    Task { await patch(key: key, encoded: encoded) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSaving || draft.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 460, minHeight: 300)
+    }
+
+    private func patch(key: String, encoded: String?) async {
+        guard let client = model.client else { return }
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            let patchBody: JSONValue = ["data": [key: encoded.map(JSONValue.string) ?? .null]]
+            _ = try await client.mergePatch(.secrets, name: secret.name, namespace: secret.namespace, patch: patchBody)
+            model.toast = encoded == nil ? "Removed key \"\(key)\"" : "Updated secret \"\(secret.name)\""
+            await model.reload()
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }
 
@@ -483,7 +587,7 @@ struct RulesSection: View {
                     let resources = ((rule["resources"]?.array ?? []) + (rule["nonResourceURLs"]?.array ?? [])).compactMap(\.string)
                     Text(resources.joined(separator: ", ")).font(.callout.weight(.medium))
                     let groups = (rule["apiGroups"]?.array ?? []).compactMap(\.string).map { $0.isEmpty ? "core" : $0 }
-                    if !groups.isEmpty { Text("API-Gruppen: \(groups.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary) }
+                    if !groups.isEmpty { Text("API Groups: \(groups.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary) }
                     ChipList(items: (rule["verbs"]?.array ?? []).compactMap(\.string))
                 }
             }

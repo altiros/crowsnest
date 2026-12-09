@@ -155,12 +155,7 @@ struct ResourceListView: View {
         .navigationSubtitle(subtitle)
         #endif
         .task(id: model.reloadKey) {
-            while !Task.isCancelled {
-                await model.reload()
-                let interval = ClusterModel.refreshInterval
-                guard interval > 0 else { break }
-                try? await Task.sleep(for: .seconds(interval))
-            }
+            await model.watchLoop()
         }
     }
 
@@ -177,7 +172,11 @@ struct ResourceListView: View {
     private var subtitle: String {
         var parts = ["\(model.filteredObjects.count) objects"]
         if model.selectedObjectIDs.count > 1 { parts.append("\(model.selectedObjectIDs.count) selected") }
-        if let date = model.lastRefresh { parts.append("updated \(date.formatted(date: .omitted, time: .standard))") }
+        if model.isWatching {
+            parts.append("live")
+        } else if let date = model.lastRefresh {
+            parts.append("updated \(date.formatted(date: .omitted, time: .standard))")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -265,8 +264,14 @@ struct ObjectActionsMenu: View {
                 Button("Cordon", systemImage: "nosign") { model.pendingAction = .init(kind: .cordon, object: object) }
             case .uncordon:
                 Button("Uncordon", systemImage: "checkmark.circle") { model.pendingAction = .init(kind: .uncordon, object: object) }
+            case .drain:
+                Button("Drain…", systemImage: "arrow.up.right.square") { model.pendingAction = .init(kind: .drain, object: object) }
             case .trigger:
                 Button("Run Now", systemImage: "play") { model.pendingAction = .init(kind: .trigger, object: object) }
+            case .suspend:
+                Button("Suspend", systemImage: "pause.circle") { model.pendingAction = .init(kind: .suspend, object: object) }
+            case .resume:
+                Button("Resume", systemImage: "play.circle") { model.pendingAction = .init(kind: .resume, object: object) }
             case .delete:
                 Divider()
                 Button("Delete", systemImage: "trash", role: .destructive) { model.pendingAction = .init(kind: .delete, object: object) }

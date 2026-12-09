@@ -262,6 +262,94 @@ extension ResourceKind {
         ]
     )
 
+    public static let endpointSlices = ResourceKind(
+        kind: "EndpointSlice", group: "discovery.k8s.io", plural: "endpointslices", title: "Endpoint Slices",
+        category: .network, symbol: "point.3.filled.connected.trianglepath.dotted",
+        columns: [
+            ResourceColumn("Address Type", width: .narrow, value: text("addressType", "–")),
+            ResourceColumn("Ports") { o in
+                let ports = (o["ports"]?.array ?? []).compactMap { p -> String? in
+                    guard let port = p["port"]?.int else { return nil }
+                    let proto = p["protocol"]?.string ?? "TCP"
+                    return "\(port)/\(proto)"
+                }
+                return .text(joined(ports))
+            },
+            ResourceColumn("Endpoints", width: .wide) { o in
+                let addrs = (o["endpoints"]?.array ?? []).flatMap { ($0["addresses"]?.array ?? []).compactMap(\.string) }
+                return .text(addrs.isEmpty ? "<none>" : addrs.prefix(5).joined(separator: ", ") + (addrs.count > 5 ? " +\(addrs.count - 5)" : ""))
+            },
+        ]
+    )
+
+    // MARK: Gateway API (promoted into Network when CRDs are installed)
+
+    public static let gatewayGroup = "gateway.networking.k8s.io"
+
+    public static let gatewayClasses = ResourceKind(
+        kind: "GatewayClass", group: gatewayGroup, plural: "gatewayclasses", namespaced: false,
+        title: "Gateway Classes", category: .network, symbol: "signpost.right.and.left",
+        columns: [
+            ResourceColumn("Controller", width: .wide, value: text("spec.controllerName", "–")),
+            ResourceColumn("Accepted", width: .narrow) { o in
+                let accepted = o.conditions.first { $0.type == "Accepted" }?.status ?? "Unknown"
+                return .status(accepted, accepted == "True" ? .ok : (accepted == "False" ? .error : .neutral))
+            },
+        ]
+    )
+
+    public static let gateways = ResourceKind(
+        kind: "Gateway", group: gatewayGroup, plural: "gateways",
+        title: "Gateways", category: .network, symbol: "network",
+        columns: [
+            ResourceColumn("Class", value: text("spec.gatewayClassName", "–")),
+            ResourceColumn("Addresses", width: .wide) { o in
+                .text(joined((o["status.addresses"]?.array ?? []).compactMap { $0["value"]?.string }))
+            },
+            ResourceColumn("Programmed", width: .narrow) { o in
+                let programmed = o.conditions.first { $0.type == "Programmed" }?.status ?? "Unknown"
+                return .status(programmed, programmed == "True" ? .ok : (programmed == "False" ? .error : .progress))
+            },
+        ]
+    )
+
+    public static let httpRoutes = ResourceKind(
+        kind: "HTTPRoute", group: gatewayGroup, plural: "httproutes",
+        title: "HTTP Routes", category: .network, symbol: "arrow.triangle.branch",
+        columns: [
+            ResourceColumn("Hostnames", width: .wide) { o in
+                .text(joined((o["spec.hostnames"]?.array ?? []).compactMap(\.string)))
+            },
+            ResourceColumn("Parent Refs", width: .wide) { o in
+                let refs = (o["spec.parentRefs"]?.array ?? []).compactMap { ref -> String? in
+                    guard let name = ref["name"]?.string else { return nil }
+                    if let ns = ref["namespace"]?.string { return "\(ns)/\(name)" }
+                    return name
+                }
+                return .text(joined(refs))
+            },
+            ResourceColumn("Rules", width: .narrow, value: count("spec.rules")),
+        ]
+    )
+
+    public static let grpcRoutes = ResourceKind(
+        kind: "GRPCRoute", group: gatewayGroup, plural: "grpcroutes",
+        title: "gRPC Routes", category: .network, symbol: "arrow.triangle.swap",
+        columns: [
+            ResourceColumn("Hostnames", width: .wide) { o in
+                .text(joined((o["spec.hostnames"]?.array ?? []).compactMap(\.string)))
+            },
+            ResourceColumn("Parent Refs", width: .wide) { o in
+                let refs = (o["spec.parentRefs"]?.array ?? []).compactMap { $0["name"]?.string }
+                return .text(joined(refs))
+            },
+            ResourceColumn("Rules", width: .narrow, value: count("spec.rules")),
+        ]
+    )
+
+    /// Rich Gateway API definitions keyed by kind name; matched against installed CRDs so they appear only when present.
+    public static let gatewayAPIKinds: [ResourceKind] = [.gatewayClasses, .gateways, .httpRoutes, .grpcRoutes]
+
     public static let ingresses = ResourceKind(
         kind: "Ingress", group: "networking.k8s.io", plural: "ingresses", title: "Ingresses", category: .network, symbol: "globe",
         columns: [
@@ -398,7 +486,7 @@ extension ResourceKind {
         .pods, .deployments, .daemonSets, .statefulSets, .replicaSets, .jobs, .cronJobs,
         .configMaps, .secrets, .resourceQuotas, .limitRanges, .horizontalPodAutoscalers, .podDisruptionBudgets,
         .priorityClasses, .leases, .mutatingWebhooks, .validatingWebhooks,
-        .services, .endpoints, .ingresses, .ingressClasses, .networkPolicies,
+        .services, .endpoints, .endpointSlices, .ingresses, .ingressClasses, .networkPolicies,
         .persistentVolumeClaims, .persistentVolumes, .storageClasses,
         .serviceAccounts, .clusterRoles, .roles, .clusterRoleBindings, .roleBindings,
         .customResourceDefinitions,

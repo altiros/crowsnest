@@ -122,7 +122,7 @@ public actor KubeClient {
         var request = HTTPClientRequest(url: url(path: path, query: query))
         request.method = method.http
         request.headers.add(name: "Accept", value: accept)
-        request.headers.add(name: "User-Agent", value: "Crowsnest/0.3")
+        request.headers.add(name: "User-Agent", value: "Crowsnest/1.0")
         if let auth = try await authorization(forceRefresh: forceAuthRefresh) {
             request.headers.add(name: "Authorization", value: auth)
         }
@@ -188,20 +188,107 @@ public actor KubeClient {
 
     // MARK: - Resources
 
-    /// Lists objects of a kind. `namespace == nil` lists across all namespaces.
-    public func list(_ kind: ResourceKind, namespace: String? = nil, labelSelector: String? = nil,
-                     fieldSelector: String? = nil) async throws -> [KubeObject] {
+    /// A resource list along with its `metadata.resourceVersion` for subsequent watches.
+    public struct ListResult: Sendable {
+        public var items: [KubeObject]
+        public var resourceVersion: String?
+    }
+
+    /// A single event emitted by the Kubernetes Watch API (`?watch=true`).
+    public struct WatchEvent: Sendable {
+        public enum EventType: String, Sendable {
+            case added = "ADDED"
+            case modified = "MODIFIED"
+            case deleted = "DELETED"
+            case bookmark = "BOOKMARK"
+            case error = "ERROR"
+        }
+        public var type: EventType
+        public var object: KubeObject
+    }
+
+    /// Lists objects of a kind together with the list's `resourceVersion`.
+    public func listWithVersion(_ kind: ResourceKind, namespace: String? = nil, labelSelector: String? = nil,
+                                fieldSelector: String? = nil) async throws -> ListResult {
         var query: [String: String] = [:]
         if let labelSelector { query["labelSelector"] = labelSelector }
         if let fieldSelector { query["fieldSelector"] = fieldSelector }
         let list = try await json(path: kind.path(namespace: namespace), query: query)
-        return (list["items"]?.array ?? []).map { item in
+        let rv = list["metadata"]?["resourceVersion"]?.string
+        let items = (list["items"]?.array ?? []).map { item -> KubeObject in
             var item = item
             // List items omit kind/apiVersion; add them so the object is self-describing.
             if item["kind"] == nil { item["kind"] = .string(kind.kind) }
             if item["apiVersion"] == nil { item["apiVersion"] = .string(kind.apiVersion) }
             return KubeObject(item)
         }
+        return ListResult(items: items, resourceVersion: rv)
+    }
+
+    /// Lists objects of a kind. `namespace == nil` lists across all namespaces.
+    public func list(_ kind: ResourceKind, namespace: String? = nil, labelSelector: String? = nil,
+                     fieldSelector: String? = nil) async throws -> [KubeObject] {
+        try await listWithVersion(kind, namespace: namespace, labelSelector: labelSelector, fieldSelector: fieldSelector).items
+    }
+
+    /// Streams live changes for a resource kind via the Kubernetes Watch API (`?watch=true`).
+    public nonisolated func watch(_ kind: ResourceKind, namespace: String? = nil, resourceVersion: String? = nil,
+                                  labelSelector: String? = nil) -> AsyncThrowingStream<WatchEvent, Error> {
+        if demo != nil {
+            return AsyncThrowingStream { $0.finish() }
+        }
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var query: [String: String] = ["watch": "true", "allowWatchBookmarks": "true"]
+                    if let resourceVersion, !resourceVersion.isEmpty { query["resourceVersion"] = resourceVersion }
+                    if let labelSelector, !labelSelector.isEmpty { query["labelSelector"] = labelSelector }
+                    let request = try await self.makeRequest(.get, path: kind.path(namespace: namespace), query: query)
+                    let response = try await self.http.execute(request, deadline: .now() + .hours(24))
+                    guard response.status.code == 200 else {
+                        let body = try await response.body.collect(upTo: 1 << 20)
+                        throw Self.apiError(status: Int(response.status.code), body: Data(buffer: body))
+                    }
+                    var pending: [UInt8] = []
+                    for try await chunk in response.body {
+                        pending.append(contentsOf: chunk.readableBytesView)
+                        while let nl = pending.firstIndex(of: 0x0A) {
+                            let lineBytes = Data(pending[..<nl])
+                            pending.removeSubrange(...nl)
+                            if let event = Self.parseWatchLine(lineBytes, kind: kind) {
+                                continuation.yield(event)
+                                if event.type == .error {
+                                    continuation.finish()
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    if !pending.isEmpty, let event = Self.parseWatchLine(Data(pending), kind: kind) {
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    static func parseWatchLine(_ data: Data, kind: ResourceKind) -> WatchEvent? {
+        guard !data.isEmpty,
+              let envelope = try? JSONValue(jsonData: data),
+              let typeStr = envelope["type"]?.string,
+              let eventType = WatchEvent.EventType(rawValue: typeStr),
+              var obj = envelope["object"] else { return nil }
+        if eventType != .error {
+            if obj["kind"] == nil { obj["kind"] = .string(kind.kind) }
+            if obj["apiVersion"] == nil { obj["apiVersion"] = .string(kind.apiVersion) }
+        }
+        return WatchEvent(type: eventType, object: KubeObject(obj))
     }
 
     public func get(_ kind: ResourceKind, name: String, namespace: String?) async throws -> KubeObject {
@@ -251,6 +338,110 @@ public actor KubeClient {
     /// Cordon / uncordon a node.
     public func setUnschedulable(node: String, _ unschedulable: Bool) async throws {
         try await mergePatch(.nodes, name: node, namespace: nil, patch: ["spec": ["unschedulable": .bool(unschedulable)]])
+    }
+
+    /// Result of draining a node.
+    public struct DrainResult: Sendable, Equatable {
+        public var evicted: Int
+        public var skippedDaemonSets: Int
+        public var skippedMirrorPods: Int
+        public var failed: [String]
+    }
+
+    /// Cordons a node and evicts all evictable pods (skipping DaemonSet pods, mirror pods and finished pods).
+    public func drain(node: String) async throws -> DrainResult {
+        try await setUnschedulable(node: node, true)
+        let pods = try await list(.pods, namespace: nil, fieldSelector: "spec.nodeName=\(node)")
+        var result = DrainResult(evicted: 0, skippedDaemonSets: 0, skippedMirrorPods: 0, failed: [])
+        for pod in pods {
+            let phase = pod["status.phase"]?.string
+            if phase == "Succeeded" || phase == "Failed" { continue }
+            if pod.annotations["kubernetes.io/config.mirror"] != nil {
+                result.skippedMirrorPods += 1
+                continue
+            }
+            if pod.ownerReferences.contains(where: { $0["kind"]?.string == "DaemonSet" }) {
+                result.skippedDaemonSets += 1
+                continue
+            }
+            guard let ns = pod.namespace else { continue }
+            let eviction: JSONValue = [
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": ["name": .string(pod.name), "namespace": .string(ns)],
+            ]
+            do {
+                _ = try await json(.post, path: ResourceKind.pods.path(namespace: ns, name: pod.name, subresource: "eviction"), body: eviction)
+                result.evicted += 1
+            } catch {
+                // Fallback to direct delete if the API server does not support eviction (e.g. demo cluster).
+                if let e = error as? KubeError, e.httpStatus == 404 || (demo != nil && e.httpStatus == 400) {
+                    do {
+                        try await delete(.pods, name: pod.name, namespace: ns)
+                        result.evicted += 1
+                    } catch {
+                        result.failed.append("\(ns)/\(pod.name): \(error.localizedDescription)")
+                    }
+                } else {
+                    result.failed.append("\(ns)/\(pod.name): \(error.localizedDescription)")
+                }
+            }
+        }
+        return result
+    }
+
+    /// Suspends or resumes a CronJob (`spec.suspend`).
+    public func setSuspended(cronJob: String, namespace: String?, _ suspended: Bool) async throws {
+        try await mergePatch(.cronJobs, name: cronJob, namespace: namespace, patch: ["spec": ["suspend": .bool(suspended)]])
+    }
+
+    /// Proxies an HTTP GET request to a Kubernetes Service via the API server's service proxy subresource.
+    public func serviceProxy(namespace: String, service: String, port: String? = nil, path: String,
+                             query: [String: String] = [:], timeout: TimeAmount = .seconds(20)) async throws -> Data {
+        let target = port.map { "\(service):\($0)" } ?? service
+        let cleanPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let proxyPath = "/api/v1/namespaces/\(namespace)/services/\(target)/proxy/\(cleanPath)"
+        return try await send(.get, path: proxyPath, query: query, accept: "application/json, */*", timeout: timeout)
+    }
+
+    /// Result of an `authorization.k8s.io/v1` `SubjectAccessReview`.
+    public struct AccessReviewResult: Sendable, Equatable {
+        public var allowed: Bool
+        public var denied: Bool
+        public var reason: String?
+        public var evaluationError: String?
+    }
+
+    /// Runs a live `SubjectAccessReview` (`kubectl auth can-i --as=...`) against the cluster.
+    public func subjectAccessReview(user: String? = nil, groups: [String] = [], namespace: String? = nil,
+                                    group: String = "", resource: String, subresource: String? = nil,
+                                    name: String? = nil, verb: String) async throws -> AccessReviewResult {
+        var resourceAttrs: [String: JSONValue] = [
+            "group": .string(group),
+            "resource": .string(resource),
+            "verb": .string(verb),
+        ]
+        if let namespace, !namespace.isEmpty { resourceAttrs["namespace"] = .string(namespace) }
+        if let subresource, !subresource.isEmpty { resourceAttrs["subresource"] = .string(subresource) }
+        if let name, !name.isEmpty { resourceAttrs["name"] = .string(name) }
+
+        var spec: [String: JSONValue] = ["resourceAttributes": .object(resourceAttrs)]
+        if let user, !user.isEmpty { spec["user"] = .string(user) }
+        if !groups.isEmpty { spec["groups"] = .array(groups.map(JSONValue.string)) }
+
+        let body: JSONValue = [
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SubjectAccessReview",
+            "spec": .object(spec),
+        ]
+        let response = try await json(.post, path: "/apis/authorization.k8s.io/v1/subjectaccessreviews", body: body)
+        let status = response["status"]
+        return AccessReviewResult(
+            allowed: status?["allowed"]?.bool ?? false,
+            denied: status?["denied"]?.bool ?? false,
+            reason: status?["reason"]?.string,
+            evaluationError: status?["evaluationError"]?.string
+        )
     }
 
     /// Manually triggers a CronJob, like `kubectl create job --from=cronjob/<name>`.

@@ -142,6 +142,7 @@ struct NewResourceMenu: View {
 struct EditorTabView: View {
     @Environment(ClusterModel.self) private var model
     @Bindable var tab: EditorTab
+    @State private var showDiff = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -158,7 +159,11 @@ struct EditorTabView: View {
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.12))
             }
-            YAMLEditorView(text: $tab.text, errorLine: tab.errorLine)
+            if showDiff {
+                DiffView(lines: TextDiff.unified(old: tab.savedText, new: tab.text))
+            } else {
+                YAMLEditorView(text: $tab.text, errorLine: tab.errorLine)
+            }
             statusBar
         }
     }
@@ -177,8 +182,13 @@ struct EditorTabView: View {
                 Button("Reload", systemImage: "arrow.clockwise") { Task { await model.reloadFromServer(tab) } }
                     .help("Load the current state from the server (discards changes)")
             }
-            Button("Revert", systemImage: "arrow.uturn.backward") { tab.text = tab.savedText }
+            Button("Revert", systemImage: "arrow.uturn.backward") { tab.text = tab.savedText; showDiff = false }
                 .disabled(!tab.isDirty)
+            Button(showDiff ? "Editor" : "Diff", systemImage: showDiff ? "chevron.left.forwardslash.chevron.right" : "arrow.left.arrow.right.square") {
+                showDiff.toggle()
+            }
+            .help("Show YAML differences before applying")
+            .disabled(!tab.isDirty)
             Button("Validate", systemImage: "checkmark.shield") { Task { await model.save(tab, dryRun: true) } }
                 .help("Server-side dry run: validates without changing anything")
                 .disabled(tab.isBusy)

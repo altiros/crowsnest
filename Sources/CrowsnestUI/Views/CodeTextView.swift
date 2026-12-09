@@ -12,6 +12,16 @@ struct CodeTextView: View {
     }
 }
 
+/// Read-only monospaced text view that displays styled `NSAttributedString` content (e.g. ANSI-colored logs).
+struct AttributedCodeTextView: View {
+    let attributedText: NSAttributedString
+    var scrollToEnd = false
+
+    var body: some View {
+        PlatformAttributedTextView(attributedText: attributedText, scrollToEnd: scrollToEnd)
+    }
+}
+
 #if os(macOS)
 import AppKit
 
@@ -68,6 +78,36 @@ private struct PlatformCodeTextView: NSViewRepresentable {
         }
     }
 }
+
+private struct PlatformAttributedTextView: NSViewRepresentable {
+    let attributedText: NSAttributedString
+    var scrollToEnd: Bool
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        let textView = scrollView.documentView as! NSTextView
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.backgroundColor = .controlBackgroundColor
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.textStorage?.setAttributedString(attributedText)
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView,
+              let storage = textView.textStorage else { return }
+        if !storage.isEqual(to: attributedText) {
+            storage.setAttributedString(attributedText)
+            if scrollToEnd {
+                textView.scrollToEndOfDocument(nil)
+            }
+        }
+    }
+}
 #else
 import UIKit
 
@@ -109,6 +149,28 @@ private struct PlatformCodeTextView: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             text.wrappedValue = textView.text
+        }
+    }
+}
+
+private struct PlatformAttributedTextView: UIViewRepresentable {
+    let attributedText: NSAttributedString
+    var scrollToEnd: Bool
+
+    func makeUIView(context: Context) -> UITextView {
+        let textView = UITextView()
+        textView.isEditable = false
+        textView.isFindInteractionEnabled = true
+        textView.attributedText = attributedText
+        return textView
+    }
+
+    func updateUIView(_ textView: UITextView, context: Context) {
+        if textView.attributedText != attributedText {
+            textView.attributedText = attributedText
+            if scrollToEnd, attributedText.length > 0 {
+                textView.scrollRangeToVisible(NSRange(location: attributedText.length - 1, length: 1))
+            }
         }
     }
 }

@@ -30,23 +30,30 @@ extension ClusterModel {
     }
 
     /// Opens (or focuses) an edit tab for an object, loading its latest state.
-    public func openEditor(for object: KubeObject) {
+    /// When `modifiedYAML` is provided, the tab opens with `savedText` set to the live object and `text` set to `modifiedYAML`
+    /// so the user can immediately review the diff before saving.
+    public func openEditor(for object: KubeObject, modifiedYAML: String? = nil) {
         guard let kind = kind(for: object) else { return }
         isEditorVisible = true
         if let existing = editorTabs.first(where: {
             if case .edit(let k, let n, let ns) = $0.mode { return k == kind && n == object.name && ns == object.namespace }
             return false
         }) {
+            if let modifiedYAML { existing.text = modifiedYAML }
             activeDockTabID = existing.id
             return
         }
+        let baseline = (try? object.cleanedForDisplay.yamlString()) ?? ""
         let tab = EditorTab(mode: .edit(kind: kind, name: object.name, namespace: object.namespace),
                             title: "\(kind.kind)/\(object.name)", symbol: kind.symbol,
-                            text: (try? object.cleanedForDisplay.yamlString()) ?? "",
+                            text: baseline,
                             resourceVersion: object.resourceVersion)
+        if let modifiedYAML { tab.text = modifiedYAML }
         editorTabs.append(tab)
         activeDockTabID = tab.id
-        Task { await reloadFromServer(tab, onlyIfClean: true) }
+        if modifiedYAML == nil {
+            Task { await reloadFromServer(tab, onlyIfClean: true) }
+        }
     }
 
     public func newResourceTab(_ template: ResourceTemplate = .empty) {

@@ -19,7 +19,7 @@ struct ObjectDetailView: View {
 
     private var tabs: [Tab] {
         var result: [Tab] = [.overview, .yaml]
-        if kind == .pods { result.append(.logs) }
+        if kind.capabilities.contains(.logs) { result.append(.logs) }
         if kind != .events { result.append(.events) }
         return result
     }
@@ -38,7 +38,7 @@ struct ObjectDetailView: View {
             switch tab {
             case .overview: ObjectOverviewView(object: object, kind: kind)
             case .yaml: YAMLTabView(object: object, kind: kind)
-            case .logs: LogsView(pod: object)
+            case .logs: LogsView(object: object, kind: kind)
             case .events: ObjectEventsView(object: object)
             }
         }

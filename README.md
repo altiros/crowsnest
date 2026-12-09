@@ -26,7 +26,9 @@ Crowsnest is **open source** (Apache-2.0). Official signed builds are on the [re
 
 ## Download
 
-**macOS (preview):** [download the latest release](https://github.com/altiros/crowsnest/releases) –
+**App Store (Mac & iPad):** [Download on the App Store](https://apps.apple.com/app/id6832596641) (universal app, sandboxed).
+
+**macOS (direct download, unsandboxed – with `~/.kube`, exec plugins & `helm`):** [download the latest release](https://github.com/altiros/crowsnest/releases) –
 unzip, move `Crowsnest.app` to Applications and open it. The app is signed with a Developer ID and notarized by Apple.
 
 Or with [Homebrew](https://brew.sh):
@@ -36,24 +38,23 @@ brew tap altiros/tap && brew trust altiros/tap   # once; current Homebrew asks y
 brew install --cask crowsnest
 ```
 
-**iPad:** coming via TestFlight / the App Store.
-
 Watch this repository (*Watch → Custom → Releases*) to get notified about new versions.
 
 ## Features
 
 - **Cluster overview** – nodes, pods, deployments and warnings at a glance; CPU and memory usage
   vs. requests and allocatable, with history charts
-- **Resource browser** – Workloads, Config, Network, Storage, Access Control and Custom Resources,
-  including CRDs with their printer columns
-- **Details panel** – overview, YAML, live logs and events for every resource
+- **Resource browser** – Workloads, Config, Network (incl. EndpointSlices & Gateway API), Storage, Access Control and Custom Resources,
+  including CRDs with their printer columns, updated live via the Kubernetes Watch API
+- **Command Palette (`⌘K`)** – jump quickly across resources, namespaces, contexts and actions
+- **Details panel** – overview, YAML, live logs (single container or aggregated multi-pod workload logs with ANSI colors, regex filter and export) and events for every resource
 - **Metrics** (via metrics-server) – CPU/memory per pod, container, workload, namespace and node,
   compared with requests and limits
-- **YAML editor** – syntax highlighting, live validation, server-side dry run and server-side apply,
-  templates for new resources
+- **YAML editor** – syntax highlighting, live validation, visual YAML diff before apply, server-side dry run and server-side apply,
+  templates for new resources, inline decoded Secret editing
 - **Pod shell** – a terminal inside any container
 - **Port forwarding** – to pods and services, with an overview of active forwards
-- **Actions** – scale, rollout restart, cordon/uncordon, trigger a CronJob, delete
+- **Actions** – scale, rollout restart, cordon/uncordon/drain nodes, trigger or suspend/resume a CronJob, delete
 - **Multiple clusters** – every context of your kubeconfig
 - **Demo cluster** – a built-in simulated cluster to try everything without a kubeconfig (no network access)
 - **Authentication** – client certificates, tokens and, on the Mac, exec plugins (`aws`, `gke-gcloud-auth-plugin`, `kubelogin`, …)

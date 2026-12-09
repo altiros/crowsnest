@@ -20,6 +20,9 @@ struct SidebarView: View {
                             Label(kind.title, systemImage: kind.symbol).tag(SidebarItem.kind(kind.id))
                         }
                         if category == .network {
+                            ForEach(model.installedGatewayKinds) { kind in
+                                Label(kind.title, systemImage: kind.symbol).tag(SidebarItem.kind(kind.id))
+                            }
                             Label {
                                 Text("Port Forwards")
                             } icon: {
@@ -91,7 +94,7 @@ struct SidebarView: View {
 
     @ViewBuilder
     private var customResourceGroups: some View {
-        let groups = Dictionary(grouping: model.customKinds, by: \.group)
+        let groups = Dictionary(grouping: model.unpromotedCustomKinds, by: \.group)
         ForEach(groups.keys.sorted(), id: \.self) { group in
             DisclosureGroup(isExpanded: Binding(
                 get: { expandedCRDGroups.contains(group) },

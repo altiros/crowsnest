@@ -84,6 +84,8 @@ public final class ClusterModel {
     public private(set) var listError: String?
     public private(set) var isLoading = false
     public internal(set) var lastRefresh: Date?
+    public private(set) var lastResourceVersion: String?
+    public private(set) var isWatching = false
     /// Selected rows of the resource list (multiple selection).
     public var selectedObjectIDs: Set<KubeObject.ID> = []
     /// The selected object's id when exactly one row is selected (drives the detail inspector).
@@ -134,7 +136,24 @@ public final class ClusterModel {
 
     // MARK: - Derived
 
-    public var allKinds: [ResourceKind] { ResourceKind.builtin + customKinds }
+    /// Gateway API kinds installed on this cluster, promoted into the Network section with rich columns.
+    public var installedGatewayKinds: [ResourceKind] {
+        let installed = customKinds.filter { $0.group == ResourceKind.gatewayGroup }
+        return ResourceKind.gatewayAPIKinds.compactMap { template in
+            guard let crd = installed.first(where: { $0.kind == template.kind }) else { return nil }
+            var promoted = template
+            promoted.version = crd.version
+            return promoted
+        }
+    }
+
+    /// Custom kinds excluding Gateway API kinds that are already promoted into Network.
+    public var unpromotedCustomKinds: [ResourceKind] {
+        let promotedNames = Set(installedGatewayKinds.map(\.kind))
+        return customKinds.filter { !($0.group == ResourceKind.gatewayGroup && promotedNames.contains($0.kind)) }
+    }
+
+    public var allKinds: [ResourceKind] { ResourceKind.builtin + installedGatewayKinds + unpromotedCustomKinds }
 
     public var selectedKind: ResourceKind? {
         guard case .kind(let id) = sidebarSelection else { return nil }
@@ -265,7 +284,7 @@ public final class ClusterModel {
 
     // MARK: - Loading
 
-    /// Reloads the current list. Called periodically by the list view.
+    /// Reloads the current list. Called on navigation, refresh, or watch resync.
     public func reload() async {
         guard let client, let kind = selectedKind else { return }
         loadGeneration += 1
@@ -274,23 +293,80 @@ public final class ClusterModel {
         defer { if generation == loadGeneration { isLoading = false } }
         do {
             let ns = kind.namespaced ? namespace : nil
-            let items = try await client.list(kind, namespace: ns)
+            let result = try await client.listWithVersion(kind, namespace: ns)
             var pods: [KubeObject] = []
             if Self.workloadKinds.contains(kind) { pods = (try? await client.list(.pods, namespace: ns)) ?? [] }
             guard generation == loadGeneration, selectedKind == kind else { return }
-            objects = items
+            objects = result.items
+            lastResourceVersion = result.resourceVersion
             workloadPods = pods
             listError = nil
             lastRefresh = .now
-            syncEditorTabs(with: kind, objects: items)
+            syncEditorTabs(with: kind, objects: result.items)
             if let reveal = pendingReveal, reveal.kindID == kind.id,
-               let match = items.first(where: { $0.name == reveal.name && $0.namespace == reveal.namespace }) {
+               let match = result.items.first(where: { $0.name == reveal.name && $0.namespace == reveal.namespace }) {
                 selectedObjectID = match.id
                 pendingReveal = nil
             }
         } catch {
             guard generation == loadGeneration else { return }
             listError = error.localizedDescription
+        }
+    }
+
+    /// Streams live changes via the Kubernetes Watch API and transparently falls back to polling when needed.
+    public func watchLoop() async {
+        while !Task.isCancelled {
+            await reload()
+            let interval = Self.refreshInterval
+            guard interval > 0 else { return }
+
+            guard let client, let kind = selectedKind, !isDemo else {
+                isWatching = false
+                try? await Task.sleep(for: .seconds(interval))
+                continue
+            }
+
+            let ns = kind.namespaced ? namespace : nil
+            var receivedAnyEvent = false
+            isWatching = true
+            defer { isWatching = false }
+
+            do {
+                for try await event in client.watch(kind, namespace: ns, resourceVersion: lastResourceVersion) {
+                    if Task.isCancelled || selectedKind != kind { return }
+                    receivedAnyEvent = true
+                    apply(watchEvent: event, kind: kind)
+                }
+            } catch {
+                // Watch failed (e.g. 410 Gone, proxy timeout, unsupported) – resync on next loop iteration.
+            }
+            isWatching = false
+            // Avoid tight retry loops if watch terminates immediately without events.
+            try? await Task.sleep(for: .seconds(receivedAnyEvent ? 1 : interval))
+        }
+    }
+
+    /// Applies a single Watch API event to the current object list.
+    func apply(watchEvent: KubeClient.WatchEvent, kind: ResourceKind) {
+        if let rv = watchEvent.object.resourceVersion { lastResourceVersion = rv }
+        switch watchEvent.type {
+        case .added, .modified:
+            if let index = objects.firstIndex(where: { $0.id == watchEvent.object.id }) {
+                objects[index] = watchEvent.object
+            } else {
+                objects.append(watchEvent.object)
+            }
+            lastRefresh = .now
+            syncEditorTabs(with: kind, objects: objects)
+        case .deleted:
+            objects.removeAll { $0.id == watchEvent.object.id }
+            selectedObjectIDs.remove(watchEvent.object.id)
+            lastRefresh = .now
+        case .bookmark:
+            lastRefresh = .now
+        case .error:
+            lastResourceVersion = nil
         }
     }
 
@@ -338,7 +414,7 @@ public final class ClusterModel {
     // MARK: - Actions
 
     public struct PendingAction: Identifiable, Sendable {
-        public enum Kind: Sendable { case delete, restart, cordon, uncordon, trigger }
+        public enum Kind: Sendable { case delete, restart, cordon, uncordon, drain, trigger, suspend, resume }
         public var kind: Kind
         public var object: KubeObject
         public var id: String { "\(kind)-\(object.id)" }
@@ -349,7 +425,10 @@ public final class ClusterModel {
             case .restart: "Restart \(object.kind) \"\(object.name)\"?"
             case .cordon: "Cordon node \"\(object.name)\"?"
             case .uncordon: "Uncordon node \"\(object.name)\"?"
+            case .drain: "Drain node \"\(object.name)\"?"
             case .trigger: "Run CronJob \"\(object.name)\" now?"
+            case .suspend: "Suspend CronJob \"\(object.name)\"?"
+            case .resume: "Resume CronJob \"\(object.name)\"?"
             }
         }
 
@@ -359,11 +438,14 @@ public final class ClusterModel {
             case .restart: "Restart"
             case .cordon: "Cordon"
             case .uncordon: "Uncordon"
+            case .drain: "Drain"
             case .trigger: "Run"
+            case .suspend: "Suspend"
+            case .resume: "Resume"
             }
         }
 
-        public var isDestructive: Bool { kind == .delete || kind == .cordon }
+        public var isDestructive: Bool { kind == .delete || kind == .cordon || kind == .drain }
     }
 
     public func perform(_ action: PendingAction) async {
@@ -381,9 +463,20 @@ public final class ClusterModel {
             case .cordon, .uncordon:
                 try await client.setUnschedulable(node: o.name, action.kind == .cordon)
                 toast = action.kind == .cordon ? "\(o.name) cordoned" : "\(o.name) uncordoned"
+            case .drain:
+                let result = try await client.drain(node: o.name)
+                var summary = "\(o.name) drained: \(result.evicted) evicted"
+                if result.skippedDaemonSets > 0 { summary += ", \(result.skippedDaemonSets) DaemonSet skipped" }
+                toast = summary
+                if !result.failed.isEmpty {
+                    alertMessage = "Some pods could not be evicted from \(o.name):\n" + result.failed.joined(separator: "\n")
+                }
             case .trigger:
                 let job = try await client.trigger(cronJob: o)
                 toast = "Job \(job.name) created"
+            case .suspend, .resume:
+                try await client.setSuspended(cronJob: o.name, namespace: o.namespace, action.kind == .suspend)
+                toast = action.kind == .suspend ? "\(o.name) suspended" : "\(o.name) resumed"
             }
             await reload()
         } catch {
@@ -433,8 +526,14 @@ public final class ClusterModel {
         guard let kind = kind(for: object) else { return [.delete] }
         var result: [PendingAction.Kind] = []
         if kind.capabilities.contains(.restart) { result.append(.restart) }
-        if kind == .nodes { result.append(object["spec.unschedulable"]?.bool == true ? .uncordon : .cordon) }
-        if kind == .cronJobs { result.append(.trigger) }
+        if kind == .nodes {
+            result.append(object["spec.unschedulable"]?.bool == true ? .uncordon : .cordon)
+            result.append(.drain)
+        }
+        if kind == .cronJobs {
+            result.append(.trigger)
+            result.append(object["spec.suspend"]?.bool == true ? .resume : .suspend)
+        }
         if kind != .nodes { result.append(.delete) }
         return result
     }

@@ -6,6 +6,7 @@ public struct RootView: View {
     @State private var model = ClusterModel()
     @State private var columnVisibility = NavigationSplitViewVisibility.all
     @State private var showSettings = false
+    @State private var showCommandPalette = false
     @AppStorage(SettingsKey.appearance) private var appearance = "system"
 
     public init() {}
@@ -31,7 +32,7 @@ public struct RootView: View {
             }
             // Attached once to the detail column: per-branch `.toolbar` modifiers on the
             // switching content left stale copies behind on macOS (duplicate New/Dock/Refresh).
-            .toolbar { MainToolbar() }
+            .toolbar { MainToolbar(showCommandPalette: $showCommandPalette) }
             #else
             VStack(spacing: 0) {
                 bannerAndContent.modifier(ContentSearch())
@@ -40,7 +41,7 @@ public struct RootView: View {
                     EditorDock().frame(height: 360)
                 }
             }
-            .toolbar { MainToolbar() }
+            .toolbar { MainToolbar(showCommandPalette: $showCommandPalette) }
             #endif
         }
         .environment(model)
@@ -83,6 +84,10 @@ public struct RootView: View {
         ) { tab in
             Button("Discard", role: .destructive) { model.closeEditorTab(tab, force: true) }
             Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: $showCommandPalette) {
+            CommandPaletteView()
+                .environment(model)
         }
         .sheet(item: $model.scaleTarget) { object in
             ScaleSheet(object: object)
@@ -209,6 +214,7 @@ struct ContentSearch: ViewModifier {
 
 struct MainToolbar: ToolbarContent {
     @Environment(ClusterModel.self) private var model
+    @Binding var showCommandPalette: Bool
 
     var body: some ToolbarContent {
         // No cluster actions until a kubeconfig is loaded.
@@ -220,6 +226,13 @@ struct MainToolbar: ToolbarContent {
     @ToolbarContentBuilder
     private var items: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                showCommandPalette = true
+            } label: {
+                Label("Quick Jump", systemImage: "command")
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .help("Command Palette (⌘K)")
             NewResourceMenu(label: "New")
             Button {
                 if model.editorTabs.isEmpty && model.terminals.isEmpty && !model.isEditorVisible {
